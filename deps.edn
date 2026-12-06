@@ -1,0 +1,48 @@
+{;; :build on a :jolt/native spec (auto-building the shim for consumers) arrived
+ ;; after 0.8.25.
+ :jolt/min-version "0.8.26"
+
+ :paths ["src"]
+
+ ;; libsodium supplies Ed25519, BLAKE2b, scrypt and the CSPRNG, the same
+ ;; primitives the minisign CLI links against. It is a system library, found
+ ;; through the loader the way jolt-lang/crypto finds libcrypto. Versioned
+ ;; names first: 26 is libsodium 1.0.19+, 23 is 1.0.18.
+ ;;
+ ;; slhdsa is minisign's own header-only SLH-DSA-SHA2-128s implementation
+ ;; (native/slh-dsa.h, vendored from jedisct1/minisign), compiled into a small
+ ;; shared library by the `native` task. jolt runs that task in the library's
+ ;; root the first time the file is missing, so a git dependency builds it in
+ ;; its gitlibs checkout with no extra step (needs `cc`).
+ :jolt/native [{:name "sodium"
+                :darwin  ["/opt/homebrew/lib/libsodium.26.dylib"
+                          "/opt/homebrew/lib/libsodium.23.dylib"
+                          "/usr/local/lib/libsodium.26.dylib"
+                          "/usr/local/lib/libsodium.23.dylib"
+                          "/opt/local/lib/libsodium.26.dylib"
+                          "/opt/local/lib/libsodium.23.dylib"
+                          "libsodium.26.dylib" "libsodium.23.dylib" "libsodium.dylib"]
+                :linux   ["libsodium.so.26" "libsodium.so.23" "libsodium.so"]
+                :windows ["libsodium-26.dll" "libsodium-23.dll" "libsodium.dll"]}
+               {:name "slhdsa"
+                :darwin  ["native/libslhdsa.dylib"]
+                :linux   ["native/libslhdsa.so"]
+                :windows ["native/slhdsa.dll"]
+                :build   "native"}]
+
+ :aliases {:test {:extra-paths ["test"]
+                  :main-opts ["-m" "minisign.test-runner"]}}
+
+ :tasks {:requires ([babashka.fs :as fs])
+         :init (def lib (let [os (System/getProperty "os.name")]
+                          (cond (re-find #"^Mac" os) "native/libslhdsa.dylib"
+                                (re-find #"^Windows" os) "native/slhdsa.dll"
+                                :else "native/libslhdsa.so")))
+         native {:doc "compile the vendored SLH-DSA implementation into native/"
+                 :task (when (seq (fs/modified-since lib ["native/slhdsa_shim.c" "native/slh-dsa.h"]))
+                         (shell "cc" "-O2" "-fPIC" "-shared" "native/slhdsa_shim.c" "-o" lib))}
+         test {:doc "run the tests"
+               :depends [native]
+               :task (shell "jolt -M:test")}
+         clean {:doc "remove the built native library"
+                :task (fs/delete-if-exists lib)}}}

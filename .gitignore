@@ -1,0 +1,10 @@
+.jolt/
+.cpcache/
+.nrepl-port
+target/
+native/*.so
+native/*.dylib
+native/*.dll
+native/*.a
+native/.jolt-native-build.lock
+.jolt-native-build.lock
