@@ -20,8 +20,8 @@ Supports Ed25519 keys (every minisign version) and the post-quantum SLH-DSA keys
 
 ```clojure
 ;; deps.edn
-{:deps {io.github.yogthos/minisign-jolt {:git/url "https://github.com/yogthos/minisign-jolt"
-                                       :git/sha "<sha>"}}}
+{:deps {io.github.jlt-commons/minisign-jolt {:git/url "https://github.com/jlt-commons/minisign-jolt"
+                                             :git/sha "<sha>"}}}
 ```
 
 Requirements:
