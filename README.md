@@ -44,7 +44,7 @@ Requirements:
 
 (minisign/public-key->string (:public-key kp))  ;=> "RWQ..."  (what minisign -P takes)
 (spit "my.pub" (minisign/public-key->file (:public-key kp)))
-(minisign/spit-secret-key "my.key"               ; written with 0600 permissions
+(minisign/spit-secret-key "my.key"               ; created with 0600 permissions
                           (minisign/secret-key->file (:secret-key kp) {:password "correct horse"}))
 
 (def sk (minisign/read-secret-key (slurp "my.key") {:password "correct horse"}))
@@ -99,7 +99,12 @@ after every call.
 - `:comment`: the untrusted comment line.
 - `:kdf {:opslimit n :memlimit n}`: the default is minisign's "sensitive" limits, about 1 GiB of
   memory and a couple of seconds. Lower limits still produce a key minisign can read, but one that
-  is weaker against password guessing.
+  is weaker against password guessing. Limits must be within opslimit 32768..2^29 and memlimit
+  16 MiB..8 GiB; `read-secret-key` refuses key files that ask for more, so a damaged or crafted
+  file can't keep scrypt running for hours.
+
+`spit-secret-key` creates the file with owner-only permissions and refuses to replace an existing
+file unless given `{:overwrite? true}` (like `minisign -f`).
 
 ### Errors
 
@@ -117,6 +122,8 @@ All errors are `ex-info` with a `:minisign/error` key:
 | `:password-required` / `:wrong-password` | encrypted secret keys |
 | `:invalid-comment` | a comment with a line break, unprintable characters, or over the length limit |
 | `:kdf` | scrypt couldn't get enough memory |
+| `:invalid-kdf` | `:kdf` limits outside the accepted range |
+| `:key-file-exists` | `spit-secret-key` would replace an existing file |
 
 ## How it maps to minisign
 

@@ -43,6 +43,12 @@
 (def ^:private seckey-bytes (+ keynum-sk-offset keynum-sk-bytes))
 (def ^:private pubkey-bytes (+ 2 key-id-bytes 32))
 
+;; The largest scrypt limits accepted, read or written: 16x and 8x the
+;; 'sensitive' limits minisign writes. minisign itself takes any uint64, so a
+;; damaged or crafted .key file could otherwise keep scrypt busy for hours.
+(def ^:private kdf-opslimit-max (* 16 n/scrypt-opslimit-sensitive))
+(def ^:private kdf-memlimit-max (* 8 n/scrypt-memlimit-sensitive))
+
 ;; --- errors -----------------------------------------------------------------
 
 (defn- fail
@@ -93,8 +99,8 @@
 (defn- keynum->id [^bytes keynum]
   (str/join (map #(format "%02X" (bit-and 0xff %)) (reverse keynum))))
 
-(defn- id->keynum ^bytes [^String id]
-  (when-not (re-matches #"[0-9A-Fa-f]{16}" (str id))
+(defn- id->keynum ^bytes [id]
+  (when-not (and (string? id) (re-matches #"[0-9A-Fa-f]{16}" id))
     (fail :invalid-key "a key id is 16 hex digits" {:key-id id}))
   (byte-array (map #(unchecked-byte (Integer/parseInt (apply str %) 16))
                    (reverse (partition 2 id)))))
@@ -142,10 +148,26 @@
     (fail :unsupported-algorithm "algorithm must be :ed25519 or :slh-dsa" {:algorithm algorithm}))
   algorithm)
 
-(defn- pubkey-struct ^bytes [{:keys [algorithm key-id public-key]}]
-  (concat-bytes (latin1 (algorithm->sig-alg (check-algorithm algorithm)))
-                (id->keynum key-id)
-                public-key))
+(defn- check-key
+  "K, after checking it is a key map with a known :algorithm, a 16 hex digit
+  :key-id and a 32 (public) or 64 (secret) byte array under FIELD."
+  [k field]
+  (when-not (map? k)
+    (fail :invalid-key "a key is a map" {:type (type k)}))
+  (check-algorithm (:algorithm k))
+  (id->keynum (:key-id k))
+  (let [len (if (= field :secret-key) 64 32)
+        b (get k field)]
+    (when-not (and (bytes? b) (= (alength ^bytes b) len))
+      (fail :invalid-key (str "a " (name field) " is " len " bytes")
+            {:length (when (bytes? b) (alength ^bytes b))})))
+  k)
+
+(defn- pubkey-struct ^bytes [pk]
+  (let [{:keys [algorithm key-id public-key]} (check-key pk :public-key)]
+    (concat-bytes (latin1 (algorithm->sig-alg algorithm))
+                  (id->keynum key-id)
+                  public-key)))
 
 (defn public-key->string
   "The public key as the single base64 line minisign accepts with -P."
@@ -154,10 +176,11 @@
 
 (defn public-key->file
   "The public key as the contents of a minisign .pub file."
-  [{:keys [algorithm key-id] :as pk}]
-  (str comment-prefix (if (= algorithm :slh-dsa) "minisign2" "minisign")
-       " public key " (str/upper-case key-id) "\n"
-       (public-key->string pk) "\n"))
+  [pk]
+  (let [{:keys [algorithm key-id]} (check-key pk :public-key)]
+    (str comment-prefix (if (= algorithm :slh-dsa) "minisign2" "minisign")
+         " public key " (str/upper-case key-id) "\n"
+         (public-key->string pk) "\n")))
 
 (defn read-public-key
   "Parse a public key from either the base64 line (minisign -P) or the
@@ -192,8 +215,9 @@
 (defn public-key
   "The public key of a secret key. Both algorithms store the public key in the
   last 32 bytes of the secret key."
-  [{:keys [algorithm key-id secret-key]}]
-  {:algorithm algorithm :key-id key-id :public-key (slice secret-key 32 32)})
+  [sk]
+  (let [{:keys [algorithm key-id secret-key]} (check-key sk :secret-key)]
+    {:algorithm algorithm :key-id key-id :public-key (slice secret-key 32 32)}))
 
 ;; --- secret keys ------------------------------------------------------------
 
@@ -204,6 +228,12 @@
   "The scrypt keystream minisign XORs over keynum_sk, halving the limits while
   libsodium can't allocate the memory, as minisign does. [stream ops mem]."
   [^bytes pwd ^bytes salt opslimit memlimit]
+  (when-not (and (integer? opslimit) (<= n/scrypt-opslimit-min opslimit kdf-opslimit-max)
+                 (integer? memlimit) (<= n/scrypt-memlimit-min memlimit kdf-memlimit-max))
+    (fail :invalid-kdf (str "scrypt limits must be within opslimit " n/scrypt-opslimit-min
+                            ".." kdf-opslimit-max " and memlimit " n/scrypt-memlimit-min
+                            ".." kdf-memlimit-max)
+          {:opslimit opslimit :memlimit memlimit}))
   (loop [ops opslimit mem memlimit]
     (when (or (< ops n/scrypt-opslimit-min) (< mem n/scrypt-memlimit-min))
       (fail :kdf "Unable to complete key derivation - More memory would be needed"))
@@ -219,13 +249,15 @@
     :comment    the untrusted comment line
     :kdf        {:opslimit n :memlimit n}, default minisign's 'sensitive'
                 limits (about 1 GiB and a few seconds). Lower limits are still
-                readable by minisign but weaker against guessing.
+                readable by minisign but weaker against guessing. Limits
+                outside opslimit 32768..2^29 and memlimit 16 MiB..8 GiB
+                throw :invalid-kdf.
 
   Store the result where only its owner can read it (see spit-secret-key)."
   ([sk] (secret-key->file sk {}))
-  ([{:keys [algorithm key-id secret-key]} {:keys [password comment kdf]}]
-   (check-algorithm algorithm)
-   (let [sig-alg (latin1 (algorithm->sig-alg algorithm))
+  ([sk {:keys [password comment kdf]}]
+   (let [{:keys [algorithm key-id secret-key]} (check-key sk :secret-key)
+         sig-alg (latin1 (algorithm->sig-alg algorithm))
          keynum  (id->keynum key-id)
          chk     (seckey-chk sig-alg keynum secret-key)
          plain   (concat-bytes keynum secret-key chk)
@@ -270,13 +302,17 @@
          (fail :invalid-key "Unsupported key derivation function"))
        (let [keynum-sk
              (if encrypted?
-               (let [memlimit (read-le64 b 46)]
+               ;; read-le64 wraps values of 2^63 and up to negative numbers
+               (let [opslimit (read-le64 b 38)
+                     memlimit (read-le64 b 46)]
                  (when-not password
                    (fail :password-required "The secret key is encrypted; a :password is needed"))
-                 (when (< memlimit 1024)
-                   (fail :invalid-key "The secret key can't be decrypted - The file may be damaged"))
+                 (when-not (and (<= 1024 memlimit kdf-memlimit-max)
+                                (<= 0 opslimit kdf-opslimit-max))
+                   (fail :invalid-key "The secret key can't be decrypted - The file may be damaged"
+                         {:opslimit opslimit :memlimit memlimit}))
                  (let [pwd (utf8 password)
-                       stream (or (n/scrypt pwd (slice b 6 salt-bytes) (read-le64 b 38) memlimit
+                       stream (or (n/scrypt pwd (slice b 6 salt-bytes) opslimit memlimit
                                             keynum-sk-bytes)
                                   (fail :kdf "Unable to complete key derivation - This probably means out of memory"))]
                    (try (xor-bytes (slice b keynum-sk-offset keynum-sk-bytes) stream)
@@ -292,22 +328,35 @@
          (when (and (or encrypted? (= algorithm :slh-dsa))
                     (not (Arrays/equals chk (seckey-chk sig-alg keynum sk))))
            (wipe! sk)
+           (wipe! chk)
            (if encrypted?
              (fail :wrong-password "Wrong password for that key")
              (fail :invalid-key "The secret key is damaged")))
+         (wipe! chk)
          {:algorithm algorithm :key-id (keynum->id keynum) :secret-key sk})))))
 
 (defn spit-secret-key
-  "Write the .key file contents S (from secret-key->file) to PATH, readable
-  and writable by its owner only, as minisign creates it."
-  [path s]
-  (let [f (io/file path)]
-    (when-let [parent (.getParentFile f)] (.mkdirs parent))
-    (spit f "")
-    (try (fs/set-posix-file-permissions f "rw-------")
-         (catch Exception _ nil))
-    (spit f s)
-    path))
+  "Write the .key file contents S (from secret-key->file) to a new file at
+  PATH, created readable and writable by its owner only (on POSIX systems).
+  Options:
+
+    :overwrite?  replace an existing file (minisign -f); without it an
+                 existing file throws :key-file-exists"
+  ([path s] (spit-secret-key path s {}))
+  ([path s {:keys [overwrite?]}]
+   (let [f (io/file path)
+         exists #(fail :key-file-exists (str path " already exists") {:path (str path)})]
+     (when-let [parent (.getParentFile f)] (.mkdirs parent))
+     (when (fs/exists? f)
+       (if overwrite? (fs/delete f) (exists)))
+     ;; create the file with its final permissions, so it is never readable
+     ;; by others, even while empty
+     (try (if (fs/windows?)
+            (fs/create-file f)
+            (fs/create-file f {:posix-file-permissions "rw-------"}))
+          (catch java.nio.file.FileAlreadyExistsException _ (exists)))
+     (spit f s)
+     path)))
 
 ;; --- signing ----------------------------------------------------------------
 
@@ -333,10 +382,9 @@
                              (utf8 trusted-comment))))
 
 (defn- sign*
-  [{:keys [algorithm key-id secret-key]} message open
-   {:keys [comment trusted-comment legacy? file-name]}]
-  (check-algorithm algorithm)
-  (let [fmt (format-of algorithm legacy?)
+  [sk message open {:keys [comment trusted-comment legacy? file-name]}]
+  (let [{:keys [algorithm key-id secret-key]} (check-key sk :secret-key)
+        fmt (format-of algorithm legacy?)
         trusted-comment (check-trusted-comment
                          (if (str/blank? trusted-comment)
                            (default-trusted-comment file-name (not= fmt :legacy))
@@ -425,7 +473,7 @@
 (defn- verify*
   [pk message open signature {:keys [allow-legacy?] :or {allow-legacy? true}}]
   (let [{:keys [format key-id trusted-comment] :as sig} (read-signature signature)
-        pk (if (string? pk) (read-public-key pk) pk)]
+        pk (check-key (if (string? pk) (read-public-key pk) pk) :public-key)]
     (when (and (= format :legacy) (not allow-legacy?))
       (fail :legacy-signature "Legacy (non-prehashed) signature found"))
     (when-not (= (:algorithm sig) (:algorithm pk))
@@ -433,7 +481,7 @@
             (str "This is an " (if (= format :slh-dsa) "SLH-DSA" "Ed25519")
                  " signature, but the public key is an "
                  (if (= format :slh-dsa) "Ed25519" "SLH-DSA") " key")))
-    (when-not (= (str/upper-case key-id) (str/upper-case (:key-id pk)))
+    (when-not (= key-id (str/upper-case (:key-id pk)))
       (fail :key-id-mismatch
             (str "Signature key id is " key-id " but the key id in the public key is " (:key-id pk))
             {:signature-key-id key-id :public-key-id (:key-id pk)}))

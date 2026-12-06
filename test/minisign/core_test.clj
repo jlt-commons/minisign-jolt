@@ -1,5 +1,6 @@
 (ns minisign.core-test
-  (:require [clojure.string :as str]
+  (:require [babashka.fs]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [minisign.core :as m]))
 
@@ -144,3 +145,64 @@
     (is (= :invalid-comment (error-of #(m/sign secret-key "m" {:trusted-comment "a\nb"}))))
     (is (= :invalid-comment (error-of #(m/sign secret-key "m" {:comment "a\nb"}))))
     (is (= :invalid-comment (error-of #(m/sign secret-key "m" {:trusted-comment (apply str (repeat 9000 "x"))}))))))
+
+(deftest key-validation
+  (let [{:keys [public-key secret-key]} (m/generate-keypair)
+        short-sk (assoc secret-key :secret-key (byte-array 32))
+        sig (m/sign secret-key "m")]
+    (testing "a wrong-sized secret key is refused before reaching C"
+      (is (= :invalid-key (error-of #(m/sign short-sk "m"))))
+      (is (= :invalid-key (error-of #(m/sign (assoc short-sk :algorithm :slh-dsa) "m"))))
+      (is (= :invalid-key (error-of #(m/public-key short-sk))))
+      (is (= :invalid-key (error-of #(m/secret-key->file short-sk)))))
+    (testing "malformed public keys"
+      (is (= :invalid-key (error-of #(m/public-key->string (assoc public-key :public-key (byte-array 31))))))
+      (is (= :invalid-key (error-of #(m/verify (dissoc public-key :key-id) "m" sig))))
+      (is (= :invalid-key (error-of #(m/verify (assoc public-key :key-id 'ABCDEF0123456789) "m" sig))))
+      (is (= :invalid-key (error-of #(m/verify nil "m" sig))))
+      (is (false? (m/valid? (dissoc public-key :key-id) "m" sig))))
+    (testing "a lower-case key id still verifies"
+      (is (m/valid? (update public-key :key-id str/lower-case) "m" sig)))))
+
+(defn- le64-bytes [n] (byte-array (map #(unchecked-byte (bit-shift-right n (* 8 %))) (range 8))))
+
+(defn- with-kdf-limits
+  "The .key file contents S with its opslimit and memlimit fields replaced."
+  [s opslimit memlimit]
+  (let [[c line] (str/split-lines s)
+        b (.decode (java.util.Base64/getDecoder) ^String line)]
+    (System/arraycopy (le64-bytes opslimit) 0 b 38 8)
+    (System/arraycopy (le64-bytes memlimit) 0 b 46 8)
+    (str c "\n" (.encodeToString (java.util.Base64/getEncoder) b) "\n")))
+
+(deftest kdf-limits
+  (let [{:keys [secret-key]} (m/generate-keypair)
+        f (m/secret-key->file secret-key {:password "pw" :kdf fast-kdf})]
+    (testing "key files asking for absurd scrypt limits are refused without running scrypt"
+      (is (= :invalid-key (error-of #(m/read-secret-key (with-kdf-limits f -1 16777216) {:password "pw"}))))
+      (is (= :invalid-key (error-of #(m/read-secret-key (with-kdf-limits f (bit-shift-left 1 40) 16777216)
+                                                        {:password "pw"}))))
+      (is (= :invalid-key (error-of #(m/read-secret-key (with-kdf-limits f 32768 (bit-shift-left 1 40))
+                                                        {:password "pw"})))))
+    (testing "out-of-range :kdf options"
+      (is (= :invalid-kdf (error-of #(m/secret-key->file secret-key {:password "pw" :kdf {:opslimit 1}}))))
+      (is (= :invalid-kdf (error-of #(m/secret-key->file secret-key
+                                                         {:password "pw"
+                                                          :kdf (assoc fast-kdf :memlimit (bit-shift-left 1 40))})))))))
+
+(deftest spitting-secret-keys
+  (let [{:keys [secret-key]} (m/generate-keypair)
+        s (m/secret-key->file secret-key)
+        dir (java.io.File/createTempFile "minisign" "")
+        _ (.delete dir)
+        path (str dir "/sub/my.key")]
+    (try
+      (m/spit-secret-key path s)
+      (is (= s (slurp path)))
+      (is (= "rw-------" (babashka.fs/posix->str (babashka.fs/posix-file-permissions path))))
+      (is (= :key-file-exists (error-of #(m/spit-secret-key path "other"))))
+      (is (= s (slurp path)))
+      (m/spit-secret-key path "replaced" {:overwrite? true})
+      (is (= "replaced" (slurp path)))
+      (is (= "rw-------" (babashka.fs/posix->str (babashka.fs/posix-file-permissions path))))
+      (finally (babashka.fs/delete-tree dir)))))

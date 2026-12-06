@@ -91,6 +91,16 @@
         (doseq [[p ba] (map vector ins inputs)] (release! p (alength ^bytes ba)))
         (doseq [[p n] (map vector outs outputs)] (release! p n))))))
 
+(defn- check-length!
+  "Throw unless BA is a byte array of exactly N bytes: the C functions read a
+  fixed number of bytes from key arguments, so a shorter array would be read
+  past its end."
+  [ba n what]
+  (when-not (and (bytes? ba) (= (alength ^bytes ba) n))
+    (throw (ex-info (str what " must be " n " bytes")
+                    {:minisign/error :invalid-key
+                     :length (when (bytes? ba) (alength ^bytes ba))}))))
+
 (defn- check! [ret what]
   (when-not (zero? ret)
     (throw (ex-info (str what " failed") {:minisign/error :native :function what :ret ret}))))
@@ -116,6 +126,7 @@
 (defn ed25519-sign
   "The 64-byte detached Ed25519 signature of MESSAGE under the 64-byte secret key SK."
   [^bytes sk ^bytes message]
+  (check-length! sk ed25519-secret-key-bytes "An Ed25519 secret key")
   (let [[ret [sig]] (with-buffers [message sk] [ed25519-signature-bytes]
                       (fn [[m k] [s]] (c-sign-detached s ffi/null m (alength message) k)))]
     (check! ret "crypto_sign_detached")
@@ -219,6 +230,7 @@
 (defn slhdsa-sign
   "The SLH-DSA signature of MESSAGE under SK, with the context string CTX (bytes)."
   [^bytes sk ^bytes message ^bytes ctx]
+  (check-length! sk slhdsa-secret-key-bytes "An SLH-DSA secret key")
   (let [rnd (random-bytes slhdsa-rnd-bytes)
         [ret [sig]] (with-buffers [message ctx sk rnd] [slhdsa-signature-bytes]
                       (fn [[m c k r] [s]]
